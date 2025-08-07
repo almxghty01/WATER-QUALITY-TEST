@@ -1,0 +1,129 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+
+// WiFi credentials
+const char* ssid = "your_wifi_ssid";
+const char* password = "your_wifi_password";
+
+// Server URL to send data
+const char* server_url = "http://yourserver.com/api/waterquality";
+
+// Sensor pins (ADC pins on ESP32)
+const int pH_sensor_pin = 35;
+const int turbidity_sensor_pin = 34;
+
+// Calibration constants for pH
+const float ph_neutral_voltage = 2.5;  // voltage at pH 7 (adjust with calibration)
+const float ph_voltage_per_pH = 0.18;  // voltage change per pH unit
+
+// Turbidity sensor voltage range (example values; adjust per sensor datasheet)
+const float turbidity_voltage_max = 3.0;
+const float turbidity_voltage_min = 0.4;
+
+// Measurement interval in seconds
+const int measurement_interval_sec = 300; // e.g., every 5 minutes
+
+// Status LED pin (built-in LED on many ESP32 boards)
+const int ledPin = 2;
+
+void connect_to_wifi() {
+  Serial.print("Connecting to WiFi");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  int retry_count = 0;
+  while (WiFi.status() != WL_CONNECTED && retry_count < 20) {
+    delay(500);
+    Serial.print(".");
+    retry_count++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nConnected to WiFi.");
+    digitalWrite(ledPin, HIGH); // LED ON when connected
+  } else {
+    Serial.println("\nFailed to connect WiFi.");
+    digitalWrite(ledPin, LOW);  // LED OFF if connection failed
+  }
+}
+
+float read_pH() {
+  int raw = analogRead(pH_sensor_pin);
+  float voltage = raw * (3.3 / 4095.0);
+  // Convert voltage to pH using calibration constants
+  float pH_value = 7 + (ph_neutral_voltage - voltage) / ph_voltage_per_pH;
+  return pH_value;
+}
+
+float map_voltage_to_ntu(float voltage) {
+  // Clamp voltage within sensor's expected voltage range
+  if (voltage > turbidity_voltage_max) voltage = turbidity_voltage_max;
+  if (voltage < turbidity_voltage_min) voltage = turbidity_voltage_min;
+
+  // Linear mapping: lower voltage = higher turbidity (NTU)
+  float ntu = (turbidity_voltage_max - voltage) / (turbidity_voltage_max - turbidity_voltage_min) * 100.0;
+  return ntu;
+}
+
+float read_turbidity() {
+  int raw = analogRead(turbidity_sensor_pin);
+  float voltage = raw * (3.3 / 4095.0);
+  float turbidity_ntu = map_voltage_to_ntu(voltage);
+  return turbidity_ntu;
+}
+
+void send_data(float pH, float turbidity) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi not connected. Cannot send data.");
+    return;
+  }
+
+  HTTPClient http;
+  http.begin(server_url);
+  http.addHeader("Content-Type", "application/json");
+
+  String payload = "{\"pH\": " + String(pH, 2) + ", \"turbidity\": " + String(turbidity, 2) + "}";
+
+  Serial.print("Sending data: ");
+  Serial.println(payload);
+
+  int httpResponseCode = http.POST(payload);
+
+  if (httpResponseCode > 0) {
+    Serial.print("Response code: ");
+    Serial.println(httpResponseCode);
+    String responseBody = http.getString();
+    Serial.println("Response: " + responseBody);
+  } else {
+    Serial.print("Error sending POST: ");
+    Serial.println(httpResponseCode);
+  }
+
+  http.end();
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(ledPin, OUTPUT);
+  digitalWrite(ledPin, LOW);
+
+  connect_to_wifi();
+}
+
+void loop() {
+  float pH_val = read_pH();
+  float turbidity_val = read_turbidity();
+
+  Serial.print("pH: ");
+  Serial.print(pH_val, 2);
+  Serial.print(" | Turbidity (NTU): ");
+  Serial.println(turbidity_val, 2);
+
+  send_data(pH_val, turbidity_val);
+
+  Serial.printf("Entering deep sleep for %d seconds...\n", measurement_interval_sec);
+  delay(1000); // Keep serial output before sleeping
+
+  esp_deep_sleep_enable_timer_wakeup((uint64_t)measurement_interval_sec * 1000000ULL);
+  esp_deep_sleep_start();
+}
